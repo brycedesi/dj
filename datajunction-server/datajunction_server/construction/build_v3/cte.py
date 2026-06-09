@@ -329,6 +329,31 @@ def replace_dimension_refs_in_ast(
                 break
 
 
+def columns_consumed_by_aggregate(query_ast: ast.Node) -> set[str]:
+    """Bare column names that appear as an argument to an aggregate function.
+
+    A filter on such a column must not be pushed into a CTE *upstream* of the
+    aggregation: filtering before e.g. ``MIN(event_date)`` / ``MAX(event_date)``
+    changes the aggregate's result (it would see a pre-filtered domain), so the
+    predicate must stay at/after the aggregation. Names are matched bare, since
+    the column name is preserved through the projection chain up to the
+    aggregate's argument. Window aggregates (with ``OVER``) are included too —
+    pre-filtering their input changes the per-row window result.
+    """
+    cols: set[str] = set()
+    for func in query_ast.find_all(ast.Function):
+        try:
+            is_agg = func.is_aggregation()
+        except Exception:  # unregistered UDF (e.g. NF_*): fall back to name match
+            fname = str(func.name).upper() if func.name else ""
+            is_agg = fname in {"MIN", "MAX", "SUM", "COUNT", "AVG"}
+        if not is_agg:
+            continue
+        for col in func.find_all(ast.Column):
+            cols.add(str(col.name.name).lower())
+    return cols
+
+
 def has_window_function(expr_ast: ast.Node) -> bool:
     """
     Check if an AST contains any window function (function with OVER clause).
@@ -1108,6 +1133,34 @@ def _inject_filter_into_where(
     inject_filter_into_select(cast(ast.Select, query_ast.select), filter_expr)
 
 
+def _filter_references_columns(
+    filter_str: str,
+    filter_column_aliases: dict[str, str],
+    target_columns: set[str],
+) -> bool:
+    """Whether ``filter_str`` references any column resolving into ``target_columns``.
+
+    Each column ref in the filter is resolved through ``filter_column_aliases``
+    (dimension ref → bare column name, e.g. ``...measure_date.dateint`` →
+    ``utc_date``) and compared against ``target_columns`` (bare names). A
+    role-qualified ref (``...date_id[order]``) also matches on its base.
+    """
+    try:
+        filter_ast = parse_filter(filter_str)
+    except Exception:  # pragma: no cover
+        return False
+    for col in filter_ast.find_all(ast.Column):
+        full = get_column_full_name(col)
+        if not full:  # pragma: no cover
+            continue
+        bare = filter_column_aliases.get(full) or filter_column_aliases.get(
+            full.split("[")[0],
+        )
+        if bare and bare.lower() in target_columns:
+            return True
+    return False
+
+
 def _resolve_pushdown_filters_for_cte(
     node: "Node",
     cte_query: ast.Query,
@@ -1115,6 +1168,8 @@ def _resolve_pushdown_filters_for_cte(
     filter_column_aliases: dict[str, str],
     ctx: Optional["BuildContext"] = None,
     outer_only_refs: Optional[set[str]] = None,
+    agg_consumed_columns: Optional[set[str]] = None,
+    parent_node_name: Optional[str] = None,
 ) -> tuple[list[tuple[ast.Select, ast.Expression]], set[str]]:
     """Determine which user filters can be pushed into this CTE.
 
@@ -1270,7 +1325,21 @@ def _resolve_pushdown_filters_for_cte(
                 break
             cursor = cursor.set_op.right
 
+    # Columns this node aggregates over downstream (via the grain-group parent)
+    # must not be filtered in an *upstream* CTE — that would change the
+    # aggregate's input domain. The parent node itself is exempt: its output
+    # column is the post-aggregation value, which is the correct thing to
+    # filter. See ``columns_consumed_by_aggregate`` / ``PushdownFilters``.
+    block_agg_cols = bool(agg_consumed_columns) and node.name != parent_node_name
+
     for filter_str in pushdown_filters:
+        if block_agg_cols and _filter_references_columns(
+            filter_str,
+            effective_aliases,
+            agg_consumed_columns,  # type: ignore[arg-type]  # guarded by block_agg_cols
+        ):
+            continue
+
         rewritten = _rewrite_filter_for_select(
             filter_str,
             effective_aliases,
@@ -2156,6 +2225,8 @@ def collect_node_ctes(
                 pushdown.column_aliases,
                 ctx,
                 pushdown.outer_only_refs,
+                pushdown.agg_consumed_columns,
+                pushdown.parent_node_name,
             )
             for target_select, filter_ast in injections:
                 inject_filter_into_select(target_select, filter_ast)

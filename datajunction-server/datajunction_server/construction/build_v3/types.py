@@ -190,11 +190,23 @@ class PushdownFilters:
             column there is the raw FK value, not the attribute).  Such a
             filter still pushes into the dimension's *own* CTE and lands in the
             outer WHERE.  See ``outer_only_filter_refs``.
+        agg_consumed_columns: Bare column names that the grain-group parent
+            node consumes inside an aggregate (e.g. ``MIN(event_date)``).  A
+            filter on such a column must not be pushed into a CTE *upstream* of
+            that aggregation: filtering before the aggregate changes its result
+            (``MIN`` over a pre-filtered domain != ``MIN`` then filter).  It is
+            still pushed into the parent node's own CTE (post-aggregation).
+        parent_node_name: Name of the grain-group parent node.  The parent CTE
+            is exempt from the ``agg_consumed_columns`` block because its
+            output column is the post-aggregation value, which is the correct
+            thing to filter.
     """
 
     filters: list[str]
     column_aliases: dict[str, str]
     outer_only_refs: set[str] = field(default_factory=set)
+    agg_consumed_columns: set[str] = field(default_factory=set)
+    parent_node_name: Optional[str] = None
 
 
 @dataclass

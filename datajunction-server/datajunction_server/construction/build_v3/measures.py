@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
 from datajunction_server.construction.build_v3.cte import (
     collect_node_ctes,
+    columns_consumed_by_aggregate,
     extract_dimension_node,
     inject_filter_into_select,
     strip_role_suffix,
@@ -1464,6 +1465,18 @@ def build_select_ast(
             nodes=ctx.nodes,
         )
 
+    # Columns the parent node consumes inside an aggregate (e.g. MIN(event_date)).
+    # A filter on such a column must not be pushed into a CTE upstream of that
+    # aggregation — only into the parent's own (post-aggregation) CTE.
+    agg_consumed_columns: set[str] = set()
+    if all_filters and parent_node.current and parent_node.current.query:
+        try:
+            agg_consumed_columns = columns_consumed_by_aggregate(
+                ctx.get_parsed_query(parent_node),
+            )
+        except Exception:  # pragma: no cover
+            agg_consumed_columns = set()
+
     # Build CTEs for all non-source nodes. Requested dimension filters and their
     # resolution map are passed through so each CTE can independently decide
     # whether to push a filter into its own WHERE clause.
@@ -1476,6 +1489,8 @@ def build_select_ast(
             filters=all_filters,
             column_aliases=filter_column_aliases,
             outer_only_refs=pushdown_outer_only_refs,
+            agg_consumed_columns=agg_consumed_columns,
+            parent_node_name=parent_node.name,
         )
         if all_filters
         else None,

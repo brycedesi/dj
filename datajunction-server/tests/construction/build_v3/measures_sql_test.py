@@ -3651,6 +3651,98 @@ class TestTemporalFilterPushdown:
         )
 
     @pytest.mark.asyncio
+    async def test_filter_not_pushed_below_aggregation_of_filtered_column(
+        self,
+        session,
+        client_with_build_v3,
+    ):
+        """A filter on a column that the parent aggregates (MIN(order_date))
+        must NOT be pushed into the upstream CTE that supplies the raw column.
+
+        Regression for the measures-v3 pushdown bug: the observation-window
+        predicate was being pushed into the upstream source CTE *before* a
+        ``MIN(date)`` first-event aggregation, redefining "first event" as
+        "first event in window" and inflating counts. The predicate must stay
+        at/after the aggregation (the parent node's own CTE).
+        """
+
+        def _balanced_cte_body(sql: str, cte_name: str) -> str:
+            start = sql.index(f"{cte_name} AS (") + len(f"{cte_name} AS (")
+            depth, i = 1, start
+            while depth:
+                depth += {"(": 1, ")": -1}.get(sql[i], 0)
+                i += 1
+            return sql[start : i - 1]
+
+        # Parent transform reads raw order_date from v3.order_details (upstream)
+        # and aggregates it via MIN, then tags + counts. Mirrors the firstplay
+        # CTE chain: engage_raw -> MIN(utc_date) -> firstplay -> SUM.
+        response = await client_with_build_v3.post(
+            "/nodes/transform/",
+            json={
+                "name": "v3.first_order_per_customer",
+                "display_name": "First Order Per Customer",
+                "mode": "published",
+                "query": (
+                    "WITH fo_raw AS ("
+                    "  SELECT customer_id, MIN(order_date) AS first_order_date"
+                    "  FROM v3.order_details GROUP BY customer_id"
+                    ") "
+                    "SELECT first_order_date AS order_date, customer_id, "
+                    "1 AS is_first_order FROM fo_raw"
+                ),
+                "columns": [
+                    {
+                        "name": "order_date",
+                        "type": "int",
+                        "attributes": [{"attribute_type": {"name": "primary_key"}}],
+                    },
+                    {"name": "customer_id", "type": "int"},
+                    {"name": "is_first_order", "type": "int"},
+                ],
+            },
+        )
+        assert response.status_code in (200, 201), response.text
+        response = await client_with_build_v3.post(
+            "/nodes/v3.first_order_per_customer/link",
+            json={
+                "dimension_node": "v3.date",
+                "join_type": "left",
+                "join_on": "v3.first_order_per_customer.order_date = v3.date.date_id",
+            },
+        )
+        assert response.status_code in (200, 201), response.text
+        response = await client_with_build_v3.post(
+            "/nodes/metric/",
+            json={
+                "name": "v3.first_order_count",
+                "mode": "published",
+                "query": "SELECT SUM(is_first_order) FROM v3.first_order_per_customer",
+            },
+        )
+        assert response.status_code in (200, 201), response.text
+
+        result = await build_measures_sql(
+            session=session,
+            metrics=["v3.first_order_count"],
+            dimensions=["v3.date.date_id"],
+            filters=["v3.date.date_id > 20200101"],
+        )
+        sql = result.grain_groups[0].sql
+
+        # The predicate is applied (somewhere) ...
+        assert "20200101" in sql
+        # ... and the MIN aggregation is present ...
+        assert "MIN(" in sql.upper()
+        # ... but it is NOT inside the upstream v3_order_details CTE, which feeds
+        # the MIN. Pushing it there is the bug.
+        upstream_body = _balanced_cte_body(sql, "v3_order_details")
+        assert "20200101" not in upstream_body, upstream_body
+        # It IS applied in the parent's own (post-aggregation) CTE.
+        parent_body = _balanced_cte_body(sql, "v3_first_order_per_customer")
+        assert "20200101" in parent_body, parent_body
+
+    @pytest.mark.asyncio
     async def test_parent_query_no_from_falls_back_to_parent_cte(
         self,
         session,
