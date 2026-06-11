@@ -1115,6 +1115,7 @@ def _resolve_pushdown_filters_for_cte(
     filter_column_aliases: dict[str, str],
     ctx: Optional["BuildContext"] = None,
     outer_only_refs: Optional[set[str]] = None,
+    query_fk_col_names: Optional[set[str]] = None,
 ) -> tuple[list[tuple[ast.Select, ast.Expression]], set[str]]:
     """Determine which user filters can be pushed into this CTE.
 
@@ -1175,6 +1176,17 @@ def _resolve_pushdown_filters_for_cte(
             for _dim_col_fqn, _fk_fqn in (_link.foreign_keys_reversed or {}).items():
                 if _fk_fqn:  # pragma: no branch
                     fk_col_names.add(get_short_name(_fk_fqn))
+
+    # A column that is an FK key on *any* dimension link in the query is unsafe
+    # to receive a label-domain filter, even on a transitive upstream CTE that
+    # declares no link of its own: that CTE's same-named column is a bare
+    # passthrough of the raw integer FK value, so pushing ``label = 'false'``
+    # there yields ``int = 'false'`` -> NULL.  The per-node ``fk_col_names``
+    # above only sees links declared on this node, so a filter pushed *below an
+    # aggregation* into a link-less intermediate transform would slip through.
+    # Widen with the query-wide FK columns so the block fires there too.
+    if query_fk_col_names:
+        fk_col_names |= query_fk_col_names
 
     blocked_refs: set[str] = set()
     for ref in outer_only_refs or set():
@@ -2086,6 +2098,25 @@ def collect_node_ctes(
     # Topologically sort all collected nodes
     sorted_nodes = topological_sort_nodes(ctx, all_node_names)
 
+    # FK key columns across every dimension link in the query.  Threaded into
+    # per-CTE pushdown so a label-domain filter is refused on these integer key
+    # columns even in a transitive upstream CTE that declares no link itself
+    # (e.g. when the filter would be pushed below an aggregation onto a
+    # link-less intermediate transform's raw FK passthrough).
+    query_fk_col_names: set[str] = set()
+    if pushdown:
+        from datajunction_server.construction.build_v3.utils import get_short_name
+
+        for _n in sorted_nodes:
+            _cur = getattr(_n, "current", None)
+            if _cur and _cur.dimension_links:
+                for _link in _cur.dimension_links:
+                    for _dim_fqn, _fk_fqn in (
+                        _link.foreign_keys_reversed or {}
+                    ).items():
+                        if _fk_fqn:
+                            query_fk_col_names.add(get_short_name(_fk_fqn))
+
     # Build CTE name mapping
     cte_names: dict[str, str] = {}
     for node in sorted_nodes:
@@ -2156,6 +2187,7 @@ def collect_node_ctes(
                 pushdown.column_aliases,
                 ctx,
                 pushdown.outer_only_refs,
+                query_fk_col_names,
             )
             for target_select, filter_ast in injections:
                 inject_filter_into_select(target_select, filter_ast)

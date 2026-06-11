@@ -1805,3 +1805,145 @@ class TestDimLabelFilterNameCollision:
             """,
             normalize_aliases=True,
         )
+
+
+class TestDimLabelFilterNameCollisionBelowAggregation:
+    """Regression: the label/FK name-collision block must also fire on a
+    *transitive* upstream that declares no dimension link of its own.
+
+    The dim link lives on an aggregating transform (``nm_offer``); its FK
+    column ``is_bot`` is a bare passthrough of an intermediate transform
+    (``nm_alloc``) that reads the source.  ``nm_alloc`` has no link, so the
+    per-node FK set is empty there — without the query-wide FK set, the
+    builder pushes the label filter *below the aggregation* into ``nm_alloc``
+    as ``is_bot = 'false'`` on the integer key column -> ``int = 'false'`` ->
+    empty.  The predicate must stay in the dim CTE + post-join outer WHERE.
+
+    Mirrors the production shape ``ab_nm_alloc_f -> nm_alloc -> nm_offer_funnel``
+    that silently emptied multi-report template results.
+    """
+
+    @pytest.mark.asyncio
+    async def test_label_filter_not_pushed_below_aggregation_to_linkless_upstream(
+        self,
+        client_with_build_v3,
+    ):
+        client = client_with_build_v3
+        resp = await client.post(
+            "/nodes/source/",
+            json={
+                "name": "v3.src_alloc",
+                "columns": [
+                    {"name": "account_id", "type": "int"},
+                    {"name": "is_bot", "type": "int"},
+                    {"name": "amount", "type": "double"},
+                ],
+                "mode": "published",
+                "catalog": "default",
+                "schema_": "v3",
+                "table": "alloc_src",
+            },
+        )
+        assert resp.status_code in (200, 201), resp.json()
+        # Leaf transform over the source — passthrough, NO dim link.
+        resp = await client.post(
+            "/nodes/transform/",
+            json={
+                "name": "v3.nm_alloc",
+                "query": "SELECT account_id, is_bot, amount FROM v3.src_alloc",
+                "mode": "published",
+                "primary_key": ["account_id"],
+            },
+        )
+        assert resp.status_code == 201, resp.json()
+        # Aggregating transform — this is where the dim link lives.
+        resp = await client.post(
+            "/nodes/transform/",
+            json={
+                "name": "v3.nm_offer",
+                "query": (
+                    "SELECT account_id, is_bot, SUM(amount) AS amount "
+                    "FROM v3.nm_alloc GROUP BY account_id, is_bot"
+                ),
+                "mode": "published",
+                "primary_key": ["account_id"],
+            },
+        )
+        assert resp.status_code == 201, resp.json()
+        resp = await client.post(
+            "/nodes/dimension/",
+            json={
+                "name": "v3.is_bot_dim",
+                "query": (
+                    "SELECT t.is_bot_key, t.is_bot "
+                    "FROM (SELECT 0 AS is_bot_key, 'false' AS is_bot "
+                    "UNION ALL SELECT 1, 'true') t"
+                ),
+                "mode": "published",
+                "primary_key": ["is_bot_key"],
+            },
+        )
+        assert resp.status_code == 201, resp.json()
+        resp = await client.post(
+            "/nodes/v3.nm_offer/link/",
+            json={
+                "dimension_node": "v3.is_bot_dim",
+                "join_type": "left",
+                "join_on": "v3.nm_offer.is_bot = v3.is_bot_dim.is_bot_key",
+            },
+        )
+        assert resp.status_code in (200, 201), resp.json()
+        resp = await client.post(
+            "/nodes/metric/",
+            json={
+                "name": "v3.offer_total",
+                "query": "SELECT SUM(amount) FROM v3.nm_offer",
+                "mode": "published",
+            },
+        )
+        assert resp.status_code == 201, resp.json()
+
+        response = await client.get(
+            "/sql/measures/v3/",
+            params={
+                "metrics": ["v3.offer_total"],
+                "dimensions": ["v3.is_bot_dim.is_bot"],
+                "filters": ["v3.is_bot_dim.is_bot = 'false'"],
+            },
+        )
+        assert response.status_code == 200, response.json()
+        sql = get_first_grain_group(response.json())["sql"]
+        # nm_alloc (link-less transitive upstream) must NOT carry the label
+        # predicate on its integer FK column; it only belongs in the dim CTE
+        # and the post-join outer WHERE.
+        assert_sql_equal(
+            sql,
+            """
+            WITH v3_is_bot_dim AS (
+              SELECT t.is_bot_key, t.is_bot
+              FROM (
+                SELECT 0 AS is_bot_key, 'false' AS is_bot
+                UNION ALL
+                SELECT 1, 'true'
+              ) t
+              WHERE t.is_bot = 'false'
+            ),
+            v3_nm_alloc AS (
+              SELECT account_id, is_bot, amount
+              FROM default.v3.alloc_src
+            ),
+            v3_nm_offer AS (
+              SELECT account_id, is_bot, SUM(amount) AS amount
+              FROM v3_nm_alloc
+              GROUP BY account_id, is_bot
+            )
+            SELECT t2.is_bot,
+                   SUM(t1.amount) amount_sum_HASH
+            FROM v3_nm_offer t1
+            LEFT OUTER JOIN v3_is_bot_dim t2
+              ON t1.is_bot = t2.is_bot_key
+            WHERE t2.is_bot = 'false'
+            GROUP BY t2.is_bot
+            """,
+            normalize_aliases=True,
+        )
